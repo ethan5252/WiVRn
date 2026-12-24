@@ -1,0 +1,10 @@
+#!/bin/sh
+# Reapply the UK Wi-Fi regulatory domain after NetworkManager brings wlan0 up.
+# qcacld keeps its own self-managed country, so it can revert to US on a driver
+# reset or interface restart; this hook runs the cell-base hint again.
+case "$1:$2" in
+	wlan0:up | wlan0:dhcp4-change) ;;
+	*) exit 0 ;;
+esac
+[ -x /usr/local/sbin/q1-regdom ] && /usr/local/sbin/q1-regdom GB >/dev/null 2>&1
+exit 0

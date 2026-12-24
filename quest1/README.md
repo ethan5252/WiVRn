@@ -128,13 +128,18 @@ only the global domain. The driver ignores that hint.
 
 The driver accepts a cell-base nl80211 regulatory hint. `q1-regdom` sends one
 for `GB` and then checks that `phy#0` reports `country GB: DFS-ETSI`. A systemd
-unit runs it after NetworkManager at boot.
+unit runs it after NetworkManager at boot, and a NetworkManager dispatcher
+hook runs it again when `wlan0` comes up (for example after a reconnect or
+driver reset).
 
 Install:
 
-1. Copy `q1-regdom` to `/usr/local/sbin/q1-regdom` and `q1-regdom.service` to
-   `/etc/systemd/system/q1-regdom.service`.
+1. Copy `q1-regdom` to `/usr/local/sbin/q1-regdom`, `q1-regdom.service` to
+   `/etc/systemd/system/q1-regdom.service`, and `90-q1-regdom` to
+   `/etc/NetworkManager/dispatcher.d/90-q1-regdom`.
 2. Run `systemctl daemon-reload && systemctl enable --now q1-regdom.service`.
+   Make both new files executable (`chmod 755` for `q1-regdom` and
+   `90-q1-regdom`).
 3. Check: `iw reg get` must show `country GB: DFS-ETSI` for both the global
    domain and `phy#0 (self-managed)`.
 
@@ -159,9 +164,11 @@ it again without a reboot, run `/usr/local/sbin/q1-regdom GB`.
 4. Optional Wi-Fi fixes on the headset:
    - copy `q1-wifipower` to `/usr/local/sbin/q1-wifipower` and run
      `systemctl restart q1-wifipower`;
-   - copy `q1-regdom` to `/usr/local/sbin/q1-regdom` and `q1-regdom.service`
-     to `/etc/systemd/system/q1-regdom.service`, then run
-     `systemctl daemon-reload && systemctl enable --now q1-regdom.service`.
+   - copy `q1-regdom` to `/usr/local/sbin/q1-regdom`, `q1-regdom.service`
+     to `/etc/systemd/system/q1-regdom.service`, and `90-q1-regdom` to
+     `/etc/NetworkManager/dispatcher.d/90-q1-regdom`; then run
+     `chmod 755 /usr/local/sbin/q1-regdom /etc/NetworkManager/dispatcher.d/90-q1-regdom`
+     and `systemctl daemon-reload && systemctl enable --now q1-regdom.service`.
 5. Start the WiVRn server on the PC, then start the client.
 
 The launcher exports:
@@ -195,9 +202,10 @@ has not had a live headset session yet.
 
 Wi-Fi regulatory domain: `q1-regdom.service` set the global domain and
 `phy#0` to `country GB: DFS-ETSI`. A test hint for `US` changed `phy#0` to
-`US`, then `systemctl restart q1-regdom` restored `GB`. The link stayed
-connected at 5200 MHz. Its reported receive rate stayed at 58.6 Mbit/s
-(VHT-MCS 0).
+`US`, then `systemctl restart q1-regdom` restored `GB`. The same test with
+`90-q1-regdom wlan0 up` also restored `GB`. The link stayed connected at
+5200 MHz. Its reported receive rate stayed at 58.6 Mbit/s (VHT-MCS 0). A cold
+reboot was not run; boot start is set by the enabled systemd unit.
 
 Not verified live by the author: headset visuals, real latency in games, and
 The Lab hand orientation after the blacklist fix. Please report results on the
