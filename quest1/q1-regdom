@@ -1,0 +1,141 @@
+#!/usr/bin/python3
+"""Set the Wi-Fi regulatory domain on the Quest 1 WLAN driver.
+
+The qcacld driver exposes a self-managed wiphy, so `iw reg set GB` only changes
+the global domain. A cell-base nl80211 regulatory hint reaches the driver and
+updates both the global domain and phy#0.
+"""
+
+import os
+import socket
+import struct
+import subprocess
+import sys
+import time
+
+NETLINK_GENERIC = 16
+NLM_F_REQUEST = 1
+NLM_F_ACK = 4
+NLMSG_ERROR = 2
+GENL_ID_CTRL = 0x10
+CTRL_CMD_GETFAMILY = 3
+CTRL_ATTR_FAMILY_ID = 1
+CTRL_ATTR_FAMILY_NAME = 2
+NL80211_CMD_REQ_SET_REG = 27
+NL80211_ATTR_REG_ALPHA2 = 33
+NL80211_ATTR_USER_REG_HINT_TYPE = 154
+NL80211_USER_REG_HINT_CELL_BASE = 1
+
+
+def nla(attr_type, payload):
+    length = 4 + len(payload)
+    return struct.pack("=HH", length, attr_type) + payload + b"\0" * ((-length) % 4)
+
+
+def nlmsg(msg_type, flags, seq, payload):
+    return struct.pack("=IHHII", 16 + len(payload), msg_type, flags, seq, 0) + payload
+
+
+def parse_attrs(payload):
+    offset = 0
+    while offset + 4 <= len(payload):
+        length, attr_type = struct.unpack_from("=HH", payload, offset)
+        if length < 4:
+            break
+        yield attr_type, payload[offset + 4:offset + length]
+        offset += (length + 3) & ~3
+
+
+def nl80211_family(sock):
+    seq = 1
+    body = struct.pack("=BBH", CTRL_CMD_GETFAMILY, 1, 0)
+    body += nla(CTRL_ATTR_FAMILY_NAME, b"nl80211\0")
+    sock.send(nlmsg(GENL_ID_CTRL, NLM_F_REQUEST, seq, body))
+    data = sock.recv(65536)
+    offset = 0
+    family = None
+    while offset + 16 <= len(data):
+        length, msg_type, _flags, _seq, _pid = struct.unpack_from("=IHHII", data, offset)
+        if length < 16 or offset + length > len(data):
+            break
+        payload = data[offset + 16:offset + length]
+        if msg_type == NLMSG_ERROR:
+            error = struct.unpack_from("=i", payload, 0)[0]
+            if error:
+                raise OSError(-error, os.strerror(-error))
+        elif len(payload) >= 4:
+            for attr_type, value in parse_attrs(payload[4:]):
+                if attr_type == CTRL_ATTR_FAMILY_ID and len(value) >= 2:
+                    family = struct.unpack_from("=H", value, 0)[0]
+        offset += (length + 3) & ~3
+    if family is None:
+        raise RuntimeError("nl80211 generic netlink family not found")
+    return family
+
+
+def send_cell_base_hint(country):
+    sock = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, NETLINK_GENERIC)
+    sock.settimeout(3)
+    try:
+        sock.bind((0, 0))
+        family = nl80211_family(sock)
+        seq = 2
+        body = struct.pack("=BBH", NL80211_CMD_REQ_SET_REG, 0, 0)
+        body += nla(NL80211_ATTR_REG_ALPHA2, country.encode("ascii") + b"\0")
+        body += nla(NL80211_ATTR_USER_REG_HINT_TYPE, struct.pack("=I", NL80211_USER_REG_HINT_CELL_BASE))
+        sock.send(nlmsg(family, NLM_F_REQUEST | NLM_F_ACK, seq, body))
+        data = sock.recv(65536)
+        length, msg_type, _flags, _seq, _pid = struct.unpack_from("=IHHII", data, 0)
+        if msg_type != NLMSG_ERROR or length < 20:
+            raise RuntimeError(f"unexpected nl80211 reply type {msg_type}")
+        return struct.unpack_from("=i", data, 16)[0]
+    finally:
+        sock.close()
+
+
+def phy_country():
+    try:
+        result = subprocess.run(["iw", "reg", "get"], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    in_phy = False
+    for line in result.stdout.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("phy#") or "(self-managed)" in stripped:
+            in_phy = True
+        elif in_phy and stripped.startswith("country "):
+            return stripped.split()[1].rstrip(":")
+    return None
+
+
+def main():
+    country = (sys.argv[1] if len(sys.argv) > 1 else "GB").upper()
+    if len(country) != 2 or not country.isalpha():
+        print(f"q1-regdom: invalid country code {country!r}", file=sys.stderr)
+        return 2
+
+    deadline = time.monotonic() + 60
+    last_error = "wlan phy not ready"
+    while time.monotonic() < deadline:
+        if os.path.exists("/sys/class/ieee80211/phy0"):
+            try:
+                error = send_cell_base_hint(country)
+                if error == 0:
+                    time.sleep(0.3)
+                    actual = phy_country()
+                    if actual == country:
+                        print(f"q1-regdom: Wi-Fi regulatory domain set to {country}")
+                        return 0
+                    last_error = f"hint accepted, phy#0 country is {actual or 'unknown'}"
+                else:
+                    last_error = f"nl80211 error {error} ({os.strerror(-error)})"
+            except Exception as error:  # socket/parse errors while the driver starts
+                last_error = str(error)
+        time.sleep(1)
+
+    print(f"q1-regdom: failed to set {country}: {last_error}", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

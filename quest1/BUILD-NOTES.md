@@ -187,11 +187,24 @@ The build prints a harmless linker warning about `.sframe` version 2 in
   - preloads `libwivrn_posfix.so` for SteamVR controller position flags.
   Backups: `wivrn.bak-20261224-colour-hw` (before comma fix / shim),
   `wivrn.bak-20261224-comma-shim` (before portable path change).
-- Wi-Fi: `/usr/local/sbin/q1-wifipower` changed to start with `want=off`, keep
-  power save off above 128 KiB/s, and turn it on only after 60 s below
-  128 KiB/s. Backups: `q1-wifipower.bak-20261224` (original),
+- Wi-Fi power save: `/usr/local/sbin/q1-wifipower` changed to start with
+  `want=off`, keep power save off above 128 KiB/s, and turn it on only after
+  60 s below 128 KiB/s. Backups: `q1-wifipower.bak-20261224` (original),
   `q1-wifipower.bak-20261224-startoff` (earlier fix). Service active; `iw dev
   wlan0 get power_save` shows `off`.
+- Wi-Fi country code: `/usr/local/sbin/q1-regdom` (Python 3, raw generic
+  netlink) and `/etc/systemd/system/q1-regdom.service` (enabled, active). The
+  qcacld `phy#0` is self-managed, so `iw reg set GB` changes only the global
+  domain and leaves `phy#0` at `US`. `q1-regdom` sends
+  `NL80211_CMD_REQ_SET_REG` with `NL80211_ATTR_REG_ALPHA2=GB` and
+  `NL80211_ATTR_USER_REG_HINT_TYPE=NL80211_USER_REG_HINT_CELL_BASE` (1); the
+  driver then sets `phy#0` to `GB`. The service starts after
+  `android-modem-wifi.service` and `NetworkManager.service`. Verified:
+  `iw reg get` shows `country GB: DFS-ETSI` for global and `phy#0`;
+  `/usr/local/sbin/q1-regdom US` switched `phy#0` to `US`, then
+  `systemctl restart q1-regdom` restored `GB`; the link stayed on 5200 MHz
+  (rx rate unchanged at 58.6 Mbit/s VHT-MCS 0). New files only; no backups
+  needed.
 - Server `/home/ethan52/.config/wivrn/config.json`: VAAPI H.264, wayvr,
   `openvr-compat-path: /opt/xrizer` (backup `config.json.bak-raw-20261224`).
 

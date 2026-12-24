@@ -11,9 +11,9 @@
 >   process instead.
 > - **Quest 1 on SteamOS:** fixes dark FFmpeg colours (UNORM image selected from HMD traits + BT.709
 >   full-range swscale), adds V4L2 M2M hardware H.264/H.265 decoding with software fallback, and adds
->   Quest 1 launcher/config notes for lower latency, higher stream resolution and the hand-tracking
->   blacklist fix (The Lab backwards hands). See [`quest1/README.md`](quest1/README.md) and the
->   Quest 1 release zip.
+>   Quest 1 launcher/config notes for lower latency, higher stream resolution, the hand-tracking
+>   blacklist fix (The Lab backwards hands), Wi-Fi power-save fix and the UK (GB) Wi-Fi country code
+>   service. See [`quest1/README.md`](quest1/README.md) and the Quest 1 release zip.
 >
 > **Please note:** these fixes were written with AI assistance. The Steam Frame fixes were tested on
 > one Steam Frame setup. The Quest 1 colour and hardware decode path was checked with a standalone

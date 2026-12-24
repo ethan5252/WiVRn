@@ -120,6 +120,27 @@ iw dev wlan0 set power_save off
 iw dev wlan0 get power_save
 ```
 
+### 6. Wi-Fi country code (United Kingdom / GB)
+
+The Quest 1 WLAN driver uses a self-managed regulatory domain. At first the
+global domain was `00` (world) and `phy#0` was `US`. `iw reg set GB` changes
+only the global domain. The driver ignores that hint.
+
+The driver accepts a cell-base nl80211 regulatory hint. `q1-regdom` sends one
+for `GB` and then checks that `phy#0` reports `country GB: DFS-ETSI`. A systemd
+unit runs it after NetworkManager at boot.
+
+Install:
+
+1. Copy `q1-regdom` to `/usr/local/sbin/q1-regdom` and `q1-regdom.service` to
+   `/etc/systemd/system/q1-regdom.service`.
+2. Run `systemctl daemon-reload && systemctl enable --now q1-regdom.service`.
+3. Check: `iw reg get` must show `country GB: DFS-ETSI` for both the global
+   domain and `phy#0 (self-managed)`.
+
+`q1-regdom` takes an optional two-letter country code (default `GB`). To apply
+it again without a reboot, run `/usr/local/sbin/q1-regdom GB`.
+
 ## Install on the Quest 1
 
 1. Extract the release zip to `/home/steamos/Downloads/wivrn-frame-client`.
@@ -135,7 +156,13 @@ iw dev wlan0 get power_save
 2. Install `client.json` to `/home/steamos/.config/wivrn/client.json`.
 3. Add `bin/wivrn` to Steam as a non-Steam game, or start it from the Steam
    library entry that already exists.
-4. Start the WiVRn server on the PC, then start the client.
+4. Optional Wi-Fi fixes on the headset:
+   - copy `q1-wifipower` to `/usr/local/sbin/q1-wifipower` and run
+     `systemctl restart q1-wifipower`;
+   - copy `q1-regdom` to `/usr/local/sbin/q1-regdom` and `q1-regdom.service`
+     to `/etc/systemd/system/q1-regdom.service`, then run
+     `systemctl daemon-reload && systemctl enable --now q1-regdom.service`.
+5. Start the WiVRn server on the PC, then start the client.
 
 The launcher exports:
 
@@ -165,6 +192,12 @@ sha256 `2e98ab38a455739bd1071a7d25a636e2dcba266ee16383bf2952d98a0570e813`.
 The standalone decode test above ran on the headset before this rebuild. It
 uses the same swscale colour settings that the client uses. The rebuilt client
 has not had a live headset session yet.
+
+Wi-Fi regulatory domain: `q1-regdom.service` set the global domain and
+`phy#0` to `country GB: DFS-ETSI`. A test hint for `US` changed `phy#0` to
+`US`, then `systemctl restart q1-regdom` restored `GB`. The link stayed
+connected at 5200 MHz. Its reported receive rate stayed at 58.6 Mbit/s
+(VHT-MCS 0).
 
 Not verified live by the author: headset visuals, real latency in games, and
 The Lab hand orientation after the blacklist fix. Please report results on the

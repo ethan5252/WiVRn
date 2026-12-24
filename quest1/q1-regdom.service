@@ -1,0 +1,11 @@
+[Unit]
+Description=Set Wi-Fi regulatory domain to GB (United Kingdom) for the Quest 1 WLAN driver
+After=android-modem-wifi.service NetworkManager.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/q1-regdom GB
+
+[Install]
+WantedBy=multi-user.target
