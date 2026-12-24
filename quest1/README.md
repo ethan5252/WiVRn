@@ -18,8 +18,9 @@ then the stream shader did the sRGB conversion again. The image was dark.
 
 The FFmpeg decoder now:
 
-- uses `VK_FORMAT_A8B8G8R8_UNORM_PACK32` for the decoded image, so the shader
-  converts sRGB once;
+- uses `VK_FORMAT_A8B8G8R8_UNORM_PACK32` when the stream shader converts sRGB
+  (`needs_srgb_conversion`, true on Quest 1), so the shader converts once. HMDs
+  where the shader does not convert (for example Lynx-R1) keep the sRGB format;
 - calls `sws_setColorspaceDetails()` with BT.709 coefficients, the source range
   from the decoded frame (`AVCOL_RANGE_JPEG` = full range), and full-range RGB
   output. The PC VAAPI H.264 stream is tagged full-range BT.709.
@@ -41,10 +42,15 @@ export LD_PRELOAD="/usr/local/lib/libquest1_v4l2.so${LD_PRELOAD:+:$LD_PRELOAD}"
 
 Without the shim, FFmpeg reports `Could not find a valid device`.
 
-Note: FFmpeg's `h264_v4l2m2m` does not enable the shim's low-latency display
-delay control, and it returns the first frame after the second packet. That is
-a one-frame delay (about 14 ms at 72 fps). It is much less than the software
-decode cost it replaces.
+FFmpeg's `h264_v4l2m2m` returns the first frame after the second packet. That is
+a one-frame delay (about 14 ms at 72 fps). It does not enable the shim's
+low-latency display delay control. The decoder keeps a queue of feedback and
+view metadata, so each delayed frame gets its own pose, FOV and timing data
+from its own packet. It also drains every frame that FFmpeg returns.
+
+If the hardware decoder fails while running, the client opens the software
+decoder and retries the current packet. A new decoder may need the next
+keyframe before it outputs clean frames.
 
 ### 3. Lower latency and higher resolution
 
@@ -54,7 +60,7 @@ decode cost it replaces.
 |---|---:|---:|---|
 | `bitrate_bps` | 50000000 | 25000000 | The Quest 1 Wi-Fi link reported 58.6 Mbit/s receive rate at VHT-MCS0; a 50 Mbit/s stream saturated it and caused 100-220 ms ping spikes. |
 | `fps_divider` | 2 | 1 | Streams at the 72 Hz display rate instead of 36 fps. |
-| `stream_scale` | default 0.5 | 0.875 | Raises the streamed eye image from 576x640 to about 960x1024 (aligned to 64) at `resolution_scale` 0.7. |
+| `stream_scale` | default 0.5 | 0.875 | At `resolution_scale` 0.7, raises each streamed eye from 512x576 to 896x1024 (the server aligns sizes to 64). |
 | `hand_tracking` | true | false | See the hands section below. |
 
 The PC server must use a hardware encoder. On the test PC:
@@ -103,8 +109,8 @@ skeleton, which is the normal xrizer path.
 
 `q1-wifipower` is enabled on the Quest 1. Its old startup state requested
 `power_save on` until it saw more than 1 MiB/s of traffic. The fixed script
-starts with `want=off`, keeps power save off while streaming, and only turns it
-back on after 60 s of idle traffic.
+starts with `want=off`. It keeps power save off when traffic is above
+128 KiB/s. It turns power save on only after 60 s below 128 KiB/s.
 
 Install: copy `q1-wifipower` to `/usr/local/sbin/q1-wifipower` and run
 `systemctl restart q1-wifipower`. Manual check:
@@ -117,7 +123,9 @@ iw dev wlan0 get power_save
 ## Install on the Quest 1
 
 1. Extract the release zip to `/home/steamos/Downloads/wivrn-frame-client`.
-   The launcher finds its own folder, so another install path also works.
+   The zip has no top-level folder, so `bin/`, `lib/` and `client.json` land
+   directly in that folder. The launcher finds its own folder, so another
+   install path also works.
    Required system pieces on the Quest 1:
    - `/usr/local/lib/libquest1_v4l2.so` (Quest 1 V4L2 shim)
    - `/opt/hybris/lib/libbionictls.so`
@@ -151,8 +159,12 @@ On the Quest 1, a standalone FFmpeg test decoded `/tmp/q1-test-va.h264`
 - hardware decode returned the first frame after 2 packets, software after 1;
 - the hardware path only works with `libquest1_v4l2.so` preloaded.
 
-The new client binary was cross-compiled and installed:
-sha256 `6fa902c8c50870c08fbdf259a04722c72e9dd3db0e1720941caacc42b6f12454`.
+The client binary was cross-compiled, rebuilt after the metadata-queue fix,
+and installed:
+sha256 `2e98ab38a455739bd1071a7d25a636e2dcba266ee16383bf2952d98a0570e813`.
+The standalone decode test above ran on the headset before this rebuild. It
+uses the same swscale colour settings that the client uses. The rebuilt client
+has not had a live headset session yet.
 
 Not verified live by the author: headset visuals, real latency in games, and
 The Lab hand orientation after the blacklist fix. Please report results on the
@@ -165,7 +177,7 @@ fork page.
   and libgcc. Other images need a rebuild.
 - Hand tracking is off on this setup. SteamVR's controller skeleton is not real
   hand tracking and gives backwards hands.
-- The V4L2 hardware decoder uses one frame of delay from FFmpeg.
+- The V4L2 hardware decoder uses one frame of delay from FFmpeg. The decoder pairs each delayed frame with matching metadata.
 - Wi-Fi still limits quality. If 25 Mbit/s is unstable, lower `bitrate_bps` or
   move closer to the router. If the link is clean, raise `bitrate_bps`.
 - xrizer v0.6 has known unmerged fixes for games that use controller poses
@@ -175,7 +187,8 @@ fork page.
 ## Build and rollback
 
 See [`BUILD-NOTES.md`](BUILD-NOTES.md). Rollback copies are kept next to the
-binary on the headset (`wivrn.bin.bak-sw-20261224`, `wivrn` launcher backups).
+binary on the headset (`wivrn.bin.bak-20261224-hw-v1`,
+`wivrn.bin.bak-sw-20261224`, launcher backups).
 
 ## Credits
 

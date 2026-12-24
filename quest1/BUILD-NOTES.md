@@ -1,7 +1,7 @@
 # Build notes: Quest 1 SteamOS FFmpeg client
 
 Installed binary on the test headset: `/home/steamos/Downloads/wivrn-frame-client/bin/wivrn.bin`
-- sha256: `6fa902c8c50870c08fbdf259a04722c72e9dd3db0e1720941caacc42b6f12454`
+- sha256: `2e98ab38a455739bd1071a7d25a636e2dcba266ee16383bf2952d98a0570e813`
 - Source: this fork, tag `v26.11-frame1` (`46ff4a5`) plus the FFmpeg decoder
   changes in `client/decoder/ffmpeg/ffmpeg_decoder.cpp` and `.h`.
 - FFmpeg software decoder build (`WIVRN_USE_V4L2=OFF`) with Quest 1 V4L2
@@ -12,21 +12,30 @@ Installed binary on the test headset: `/home/steamos/Downloads/wivrn-frame-clien
 ## Changes from the base fork
 
 `client/decoder/ffmpeg/ffmpeg_decoder.cpp` / `.h`:
-- Image format `eA8B8G8R8SrgbPack32` -> `eA8B8G8R8UnormPack32`. The stream
-  shader already applies the sRGB transfer function once; the sRGB image
-  format caused a second linearization (dark colours).
+- Image format is `eA8B8G8R8UnormPack32` when
+  `application::get_hmd_traits().needs_srgb_conversion` is true (Quest 1). The
+  stream shader then applies the sRGB transfer function once; the old sRGB
+  image format caused a second linearization (dark colours). HMDs where the
+  shader does not convert (for example Lynx-R1) keep `eA8B8G8R8SrgbPack32`.
 - `sws_setColorspaceDetails()` with BT.709 coefficients, source range from
   `AVFrame::color_range`, full-range RGB output.
 - Open `h264_v4l2m2m` / `hevc_v4l2m2m` first when available. If opening fails,
   or send/receive fails at runtime, reopen with the software decoder and
-  retry the packet. AV1 stays software.
+  retry the current packet. AV1 stays software.
+- A queue of `{feedback, view_info}` metadata follows each packet sent to
+  FFmpeg. Each received frame gets the oldest metadata entry. This matters for
+  the V4L2 decoder's one-frame delay, where a frame arrives with the next
+  packet. All frames returned by `avcodec_receive_frame` are drained. If send
+  returns `EAGAIN`, one frame is emitted with its metadata before send is
+  retried.
 - Log the decoder choice: `FFmpeg decoder: <name> (hardware|software)`.
 
 ## Verified on the headset
 
-Standalone test (`/tmp/q1_dec_test.c`, linked against the headset's
+Standalone swscale test (`/tmp/q1_dec_test.c`, linked against the headset's
 libavformat/libavcodec/libswscale/libavutil) decoded the 576x640 full-range
-BT.709 VAAPI H.264 sample `/tmp/q1-test-va.h264`:
+BT.709 VAAPI H.264 sample `/tmp/q1-test-va.h264`. This test ran before the
+metadata-queue rebuild:
 
 ```
 software: got first frame after 1 packets
@@ -41,7 +50,12 @@ decoder=h264_v4l2m2m 576x640 hash=aafa1ccab4bfd86e meanRGB=122.2,130.4,124.9
 
 The hardware decoder needs the shim preloaded; without it FFmpeg says
 `Could not find a valid device`. It has a one-frame output delay (first frame
-after the second packet).
+after the second packet); the client's metadata queue pairs that frame with
+its own packet data.
+
+After this test, the client was rebuilt with the metadata queue and the
+HMD-trait colour format selection. That rebuild compiled and linked, and the
+new binary was installed. No live headset client session was run.
 
 ## Rebuild recipe (cross-compiled on the PC for aarch64)
 
@@ -164,7 +178,7 @@ The build prints a harmless linker warning about `.sframe` version 2 in
 - `/home/steamos/.config/wivrn/client.json`: `resolution_scale: 0.7`,
   `bitrate_bps: 25000000`, `stream_scale: 0.875`, `fps_divider: 1`,
   `preferred_refresh_rate: 72`, `bit_depth: 10`, `hand_tracking: false`.
-  Backups: `client.json.bak-20261224`, `client.json.bak-20261224-colour-hw`.
+  Backups: `client.json.bak-20261223`, `client.json.bak-20261224-colour-hw`.
 - Launcher `/home/steamos/Downloads/wivrn-frame-client/bin/wivrn`:
   - comma-separated `WIVRN_BLACKLISTED_EXTENSIONS` (WiVRn parses the
     `blacklisted_extensions` field with `utils::split(..., ",")`);
@@ -173,14 +187,19 @@ The build prints a harmless linker warning about `.sframe` version 2 in
   - preloads `libwivrn_posfix.so` for SteamVR controller position flags.
   Backups: `wivrn.bak-20261224-colour-hw` (before comma fix / shim),
   `wivrn.bak-20261224-comma-shim` (before portable path change).
-- Wi-Fi: `/usr/local/sbin/q1-wifipower` changed to start with `want=off`
-  (backup `q1-wifipower.bak-20261224`). Service enabled and active.
+- Wi-Fi: `/usr/local/sbin/q1-wifipower` changed to start with `want=off`, keep
+  power save off above 128 KiB/s, and turn it on only after 60 s below
+  128 KiB/s. Backups: `q1-wifipower.bak-20261224` (original),
+  `q1-wifipower.bak-20261224-startoff` (earlier fix). Service active; `iw dev
+  wlan0 get power_save` shows `off`.
 - Server `/home/ethan52/.config/wivrn/config.json`: VAAPI H.264, wayvr,
   `openvr-compat-path: /opt/xrizer` (backup `config.json.bak-raw-20261224`).
 
 ## Rollback
 
 On the headset, in `/home/steamos/Downloads/wivrn-frame-client/bin`:
+- previous hardware build (before metadata queue):
+  `cp -a wivrn.bin.bak-20261224-hw-v1 wivrn.bin`;
 - software FFmpeg client before colour/hardware changes:
   `cp -a wivrn.bin.bak-sw-20261224 wivrn.bin` (sha `a264225f...`);
 - V4L2 fork build: `cp -a wivrn.bin.bak-frame-v4l2-20261224 wivrn.bin`;

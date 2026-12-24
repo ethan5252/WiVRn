@@ -9,21 +9,26 @@
 > - **Stopping Steam games:** many Steam games ignore WiVRn's request to quit and crash when the session is cut off.
 >   When a Steam VR game hasn't quit 10 seconds after you press Stop, this fork closes it through Steam's own launcher
 >   process instead.
-> - **Quest 1 on SteamOS:** fixes dark FFmpeg colours (UNORM image + BT.709
+> - **Quest 1 on SteamOS:** fixes dark FFmpeg colours (UNORM image selected from HMD traits + BT.709
 >   full-range swscale), adds V4L2 M2M hardware H.264/H.265 decoding with software fallback, and adds
 >   Quest 1 launcher/config notes for lower latency, higher stream resolution and the hand-tracking
 >   blacklist fix (The Lab backwards hands). See [`quest1/README.md`](quest1/README.md) and the
 >   Quest 1 release zip.
 >
-> **Please note:** these fixes were written with AI assistance. They were tested on one Steam Frame setup
-> and one Quest 1 SteamOS setup. The official project does not accept AI-generated code, so these
-> changes will not be offered upstream.
+> **Please note:** these fixes were written with AI assistance. The Steam Frame fixes were tested on
+> one Steam Frame setup. The Quest 1 colour and hardware decode path was checked with a standalone
+> decoder test on the headset, but a live headset session (visuals, latency, The Lab hands) is still
+> pending. The official project does not accept AI-generated code, so these changes will not be
+> offered upstream.
+>
+> **New to this?** Follow the [step-by-step Steam Frame install guide](INSTALL.md).
 >
 > **Installing:**
 > - **Quest 1 on SteamOS:** download the Quest 1 zip from this fork's [latest release](https://github.com/ethan5252/WiVRn/releases/latest),
->   extract it to `/home/steamos/Downloads/wivrn-frame-client`, copy `quest1/client.json` to
->   `/home/steamos/.config/wivrn/client.json`, then add `bin/wivrn` to Steam. Read [`quest1/README.md`](quest1/README.md)
->   first; the PC server needs the VAAPI H.264 config in [`quest1/server-config.json`](quest1/server-config.json).
+>   extract it to `/home/steamos/Downloads/wivrn-frame-client` (it has no top-level folder), copy
+>   `client.json` to `/home/steamos/.config/wivrn/client.json`, then add `bin/wivrn` to Steam. Read
+>   [`quest1/README.md`](quest1/README.md) first; the PC server needs the VAAPI H.264 config in
+>   [`quest1/server-config.json`](quest1/server-config.json).
 > - **Steam Frame / Linux PC:** use the releases from the [base fork](https://github.com/mcnealmatt85-boop/WiVRn/releases/latest).
 >   The headset client and the PC server must come from the same release. Extract `wivrn-frame-client.zip`, then in Dolphin
 >   right-click `bin/wivrn` → *Add to Steam* and set its Compatibility to *Steam Linux Runtime 4 (ARM64)*;

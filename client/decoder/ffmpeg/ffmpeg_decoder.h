@@ -22,6 +22,7 @@
 #include "decoder/decoder.h"
 #include "vk/allocation.h"
 #include "wivrn_packets.h"
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -37,6 +38,7 @@ extern "C"
 {
 	struct AVBufferRef;
 	struct AVCodecContext;
+	struct AVFrame;
 	struct SwsContext;
 }
 
@@ -73,6 +75,13 @@ private:
 	bool hardware_decoder = false;
 	void open_decoder(bool hardware);
 	void fallback_to_software();
+	struct pending_frame
+	{
+		wivrn::from_headset::feedback feedback;
+		wivrn::to_headset::video_stream_data_shard::view_info_t view_info;
+	};
+	std::deque<pending_frame> pending_frames;
+	void emit_frame(AVFrame * frame);
 	std::vector<uint8_t> packet;
 	uint64_t frame_index;
 	std::weak_ptr<scenes::stream> weak_scene;

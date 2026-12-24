@@ -19,6 +19,7 @@
 
 #include "ffmpeg_decoder.h"
 
+#include "application.h"
 #include "scenes/stream.h"
 #include "spdlog/spdlog.h"
 #include <cassert>
@@ -143,16 +144,19 @@ decoder::decoder(
 {
 	free_images.resize(image_count);
 
+	// The stream shader applies sRGB->linear when needs_srgb_conversion is true.
+	// In that case keep raw sRGB samples in a UNORM image so the shader converts
+	// once. Use an sRGB image only when the shader does not convert (e.g. Lynx-R1).
+	const bool needs_srgb_conversion = application::get_hmd_traits().needs_srgb_conversion;
+	const vk::Format image_format = needs_srgb_conversion ? vk::Format::eA8B8G8R8UnormPack32 : vk::Format::eA8B8G8R8SrgbPack32;
+
 	for (int i = 0; i < image_count; i++)
 	{
 		free_images[i] = i;
 
 		vk::ImageCreateInfo image_info{
 		        .imageType = vk::ImageType::e2D,
-		        // Raw sRGB-encoded values. The stream shader applies the sRGB transfer
-		        // function once (needs_srgb_conversion); an sRGB image format would
-		        // linearize the samples a second time and make the image dark.
-		        .format = vk::Format::eA8B8G8R8UnormPack32,
+		        .format = image_format,
 		        .extent = {
 		                .width = extent.width,
 		                .height = extent.height,
@@ -183,7 +187,7 @@ decoder::decoder(
 		        {
 		                .image = (vk::Image)decoded_images[i].image,
 		                .viewType = vk::ImageViewType::e2D,
-		                .format = image_info.format,
+		                .format = image_format,
 		                .subresourceRange = {
 		                        .aspectMask = vk::ImageAspectFlagBits::eColor,
 		                        .baseMipLevel = 0,
@@ -272,66 +276,15 @@ void decoder::push_data(std::span<std::span<const uint8_t>> data, uint64_t frame
 	this->frame_index = frame_index;
 }
 
-void decoder::frame_completed(const wivrn::from_headset::feedback & feedback, const wivrn::to_headset::video_stream_data_shard::view_info_t & view_info)
+void decoder::emit_frame(AVFrame * frame)
 {
-	spdlog::trace("ffmpeg decoder:frame_completed {}", frame_index);
-	AVPacket packet{};
-	packet.pts = AV_NOPTS_VALUE;
-	packet.dts = AV_NOPTS_VALUE;
-	packet.data = this->packet.data();
-	packet.size = this->packet.size();
-	packet.pos = -1;
-
-	std::unique_ptr<AVFrame, void (*)(AVFrame *)> frame(av_frame_alloc(), free_frame);
-	if (!frame)
-		throw std::runtime_error{"av_frame_alloc failed"};
-
-	int res = 0;
-	for (int attempt = 0; attempt < 2; attempt++)
+	if (pending_frames.empty())
 	{
-		res = avcodec_send_packet(codec.get(), &packet);
-		if (res == AVERROR(EAGAIN))
-		{
-			// The decoder still holds a frame; drain it, then retry this packet.
-			res = avcodec_receive_frame(codec.get(), frame.get());
-			av_frame_unref(frame.get());
-			if (res == 0)
-				res = avcodec_send_packet(codec.get(), &packet);
-			else if (res == AVERROR(EAGAIN))
-				res = avcodec_send_packet(codec.get(), &packet);
-		}
-		if (res < 0)
-		{
-			if (hardware_decoder && attempt == 0)
-			{
-				spdlog::warn("Hardware decoder send failed ({}), retrying with software", av_error_string(res));
-				fallback_to_software();
-				continue;
-			}
-			throw std::runtime_error{"avcodec_send_packet failed: " + av_error_string(res)};
-		}
-
-		res = avcodec_receive_frame(codec.get(), frame.get());
-		if (res == AVERROR(EAGAIN))
-		{
-			this->packet.clear();
-			return;
-		}
-		if (res < 0)
-		{
-			av_frame_unref(frame.get());
-			if (hardware_decoder && attempt == 0)
-			{
-				spdlog::warn("Hardware decoder receive failed ({}), retrying with software", av_error_string(res));
-				fallback_to_software();
-				continue;
-			}
-			throw std::runtime_error{"avcodec_receive_frame failed: " + av_error_string(res)};
-		}
-		break;
+		spdlog::warn("Decoded frame has no pending metadata, dropping it");
+		return;
 	}
-
-	this->packet.clear();
+	auto meta = pending_frames.front();
+	pending_frames.pop_front();
 
 	if (!sws)
 	{
@@ -357,16 +310,20 @@ void decoder::frame_completed(const wivrn::from_headset::feedback & feedback, co
 	free_images.pop_back();
 	lock.unlock();
 
-	decoded_images[index].frame_index = frame_index;
+	decoded_images[index].frame_index = meta.feedback.frame_index;
 	int dstStride = decoded_images[index].layout.rowPitch;
 	uint8_t * out = decoded_images[index].image.data<uint8_t>();
-	res = sws_scale(sws.get(), frame->data, frame->linesize, 0, frame->height, &out, &dstStride);
+	int res = sws_scale(sws.get(), frame->data, frame->linesize, 0, frame->height, &out, &dstStride);
 	if (res == 0)
+	{
+		std::unique_lock image_lock(mutex);
+		free_images.push_back(index);
 		throw std::runtime_error{"sws_scale failed"};
+	}
 
 	auto handle = std::make_shared<ffmpeg_blit_handle>(
-	        feedback,
-	        view_info,
+	        meta.feedback,
+	        meta.view_info,
 	        *decoded_images[index].image_view,
 	        decoded_images[index].image,
 	        extent,
@@ -376,6 +333,93 @@ void decoder::frame_completed(const wivrn::from_headset::feedback & feedback, co
 
 	if (auto scene = weak_scene.lock())
 		scene->push_blit_handle(accumulator, std::move(handle));
+}
+
+void decoder::frame_completed(const wivrn::from_headset::feedback & feedback, const wivrn::to_headset::video_stream_data_shard::view_info_t & view_info)
+{
+	spdlog::trace("ffmpeg decoder:frame_completed {}", frame_index);
+	pending_frames.push_back({feedback, view_info});
+	if (pending_frames.size() > 8)
+	{
+		spdlog::warn("Too many pending frames ({}), dropping oldest", pending_frames.size());
+		pending_frames.pop_front();
+	}
+
+	AVPacket av_packet{};
+	av_packet.pts = AV_NOPTS_VALUE;
+	av_packet.dts = AV_NOPTS_VALUE;
+	av_packet.data = this->packet.data();
+	av_packet.size = this->packet.size();
+	av_packet.pos = -1;
+
+	std::unique_ptr<AVFrame, void (*)(AVFrame *)> frame(av_frame_alloc(), free_frame);
+	if (!frame)
+		throw std::runtime_error{"av_frame_alloc failed"};
+
+	for (int attempt = 0; attempt < 2; attempt++)
+	{
+		try
+		{
+			bool sent = false;
+			for (int tries = 0; tries < 4 and not sent; tries++)
+			{
+				int res = avcodec_send_packet(codec.get(), &av_packet);
+				if (res == AVERROR(EAGAIN))
+				{
+					// The input queue is full: emit one frame with its own metadata, then retry.
+					res = avcodec_receive_frame(codec.get(), frame.get());
+					if (res == 0)
+					{
+						emit_frame(frame.get());
+						av_frame_unref(frame.get());
+						continue;
+					}
+					av_frame_unref(frame.get());
+					if (res == AVERROR(EAGAIN) or res == AVERROR_EOF)
+						throw std::runtime_error{"avcodec_send_packet: input full and no output frame to drain"};
+					throw std::runtime_error{"avcodec_receive_frame failed: " + av_error_string(res)};
+				}
+				if (res < 0)
+					throw std::runtime_error{"avcodec_send_packet failed: " + av_error_string(res)};
+				sent = true;
+			}
+			if (!sent)
+				throw std::runtime_error{"avcodec_send_packet failed: decoder input queue full"};
+
+			while (true)
+			{
+				int res = avcodec_receive_frame(codec.get(), frame.get());
+				if (res == 0)
+				{
+					emit_frame(frame.get());
+					av_frame_unref(frame.get());
+					continue;
+				}
+				if (res == AVERROR(EAGAIN) or res == AVERROR_EOF)
+					break;
+				throw std::runtime_error{"avcodec_receive_frame failed: " + av_error_string(res)};
+			}
+
+			av_frame_unref(frame.get());
+			this->packet.clear();
+			return;
+		}
+		catch (const std::exception & e)
+		{
+			av_frame_unref(frame.get());
+			if (hardware_decoder and attempt == 0)
+			{
+				spdlog::warn("Hardware decoder failed ({}), retrying current packet with software", e.what());
+				fallback_to_software();
+				// Frames buffered by the failed hardware decoder are lost. Keep only
+				// the current packet's metadata for the software retry.
+				pending_frames.clear();
+				pending_frames.push_back({feedback, view_info});
+				continue;
+			}
+			throw;
+		}
+	}
 }
 
 void decoder::supported_codecs(std::vector<wivrn::video_codec> & res)

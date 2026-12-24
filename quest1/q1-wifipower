@@ -1,4 +1,5 @@
 #!/bin/sh
+# Start with Wi-Fi power save off. Enable it only after 60 s of idle traffic.
 D=wlan0 S=/sys/class/net/wlan0/statistics
 want=off cur= calm=0 tick=0 last=
 bytes() { echo $(( $(cat $S/rx_bytes 2>/dev/null || echo 0) + $(cat $S/tx_bytes 2>/dev/null || echo 0) )); }
@@ -9,9 +10,11 @@ while :; do
 		if [ $rate -gt 1048576 ]; then
 			want=off calm=0
 		elif [ $rate -lt 131072 ]; then
+			want=off
 			calm=$((calm + 2))
-			[ $calm -ge 30 ] && want=on
+			[ $calm -ge 60 ] && want=on
 		else
+			want=off
 			calm=0
 		fi
 	fi
