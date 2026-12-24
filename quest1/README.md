@@ -1,0 +1,184 @@
+# WiVRn on Quest 1 with SteamOS
+
+This folder adds Quest 1 fixes to the Steam Frame fork
+[`mcnealmatt85-boop/WiVRn`](https://github.com/mcnealmatt85-boop/WiVRn)
+tag `v26.11-frame1` (`46ff4a5`). The base WiVRn code is GPL-3.0.
+
+Tested on one setup: a Quest 1 running SteamOS (Android 10/Quest 1 SteamVR
+stack), a Linux PC with the WiVRn server using VAAPI H.264, and xrizer v0.6 as
+the OpenVR runtime for Steam games.
+
+## Changes
+
+### 1. Correct colours (fixes dark colours)
+
+The FFmpeg client previously created its decoded image with
+`VK_FORMAT_A8B8G8R8_SRGB_PACK32`. Texture sampling converted sRGB to linear,
+then the stream shader did the sRGB conversion again. The image was dark.
+
+The FFmpeg decoder now:
+
+- uses `VK_FORMAT_A8B8G8R8_UNORM_PACK32` for the decoded image, so the shader
+  converts sRGB once;
+- calls `sws_setColorspaceDetails()` with BT.709 coefficients, the source range
+  from the decoded frame (`AVCOL_RANGE_JPEG` = full range), and full-range RGB
+  output. The PC VAAPI H.264 stream is tagged full-range BT.709.
+
+Source: `client/decoder/ffmpeg/ffmpeg_decoder.cpp`.
+
+### 2. Hardware H.264/H.265 decode with software fallback
+
+The FFmpeg client now tries `h264_v4l2m2m` (H.264) or `hevc_v4l2m2m` (H.265)
+first. If the hardware decoder cannot open, or fails during decode, the client
+reopens the stream with the normal software decoder and retries the packet.
+
+On the Quest 1 the V4L2 decoder is `/dev/video32` (driver `msm_vidc_driver`).
+It needs the Quest 1 V4L2 shim, `libquest1_v4l2.so`. The launcher preloads it:
+
+```sh
+export LD_PRELOAD="/usr/local/lib/libquest1_v4l2.so${LD_PRELOAD:+:$LD_PRELOAD}"
+```
+
+Without the shim, FFmpeg reports `Could not find a valid device`.
+
+Note: FFmpeg's `h264_v4l2m2m` does not enable the shim's low-latency display
+delay control, and it returns the first frame after the second packet. That is
+a one-frame delay (about 14 ms at 72 fps). It is much less than the software
+decode cost it replaces.
+
+### 3. Lower latency and higher resolution
+
+`quest1/client.json` sets:
+
+| Key | Old | New | Why |
+|---|---:|---:|---|
+| `bitrate_bps` | 50000000 | 25000000 | The Quest 1 Wi-Fi link reported 58.6 Mbit/s receive rate at VHT-MCS0; a 50 Mbit/s stream saturated it and caused 100-220 ms ping spikes. |
+| `fps_divider` | 2 | 1 | Streams at the 72 Hz display rate instead of 36 fps. |
+| `stream_scale` | default 0.5 | 0.875 | Raises the streamed eye image from 576x640 to about 960x1024 (aligned to 64) at `resolution_scale` 0.7. |
+| `hand_tracking` | true | false | See the hands section below. |
+
+The PC server must use a hardware encoder. On the test PC:
+
+```json
+{
+  "encoder": {
+    "encoder": "vaapi",
+    "codec": "h264"
+  },
+  "application": ["wayvr"],
+  "openvr-compat-path": "/opt/xrizer"
+}
+```
+
+File: `~/.config/wivrn/config.json` on the PC.
+
+### 4. The Lab "backwards hands" fix
+
+The Quest 1 launcher tried to disable hand tracking with:
+
+```sh
+export WIVRN_BLACKLISTED_EXTENSIONS="XR_EXT_hand_tracking
+XR_EXT_hand_tracking_data_source"
+```
+
+WiVRn reads this variable as a comma-separated list, not a newline-separated
+list (`utils/env.h`). With newlines the two names did not match any extension,
+so hand tracking stayed enabled. SteamVR on the Quest 1 reports the Touch
+controller skeleton as active OpenXR hand joints, even with hand tracking off.
+Those controller-skeleton joints are backwards. The client sent them to the
+PC, xrizer received them as OpenXR hand joints, and The Lab drew them as
+backwards hands.
+
+The launcher now uses commas:
+
+```sh
+export WIVRN_BLACKLISTED_EXTENSIONS="XR_EXT_hand_tracking,XR_EXT_hand_tracking_data_source"
+```
+
+`client.json` also has `"hand_tracking": false`. xrizer then gets no OpenXR
+hand-joint data and uses its built-in estimated Quest controller hand
+skeleton, which is the normal xrizer path.
+
+### 5. Wi-Fi power save
+
+`q1-wifipower` is enabled on the Quest 1. Its old startup state requested
+`power_save on` until it saw more than 1 MiB/s of traffic. The fixed script
+starts with `want=off`, keeps power save off while streaming, and only turns it
+back on after 60 s of idle traffic.
+
+Install: copy `q1-wifipower` to `/usr/local/sbin/q1-wifipower` and run
+`systemctl restart q1-wifipower`. Manual check:
+
+```sh
+iw dev wlan0 set power_save off
+iw dev wlan0 get power_save
+```
+
+## Install on the Quest 1
+
+1. Extract the release zip to `/home/steamos/Downloads/wivrn-frame-client`.
+   The launcher finds its own folder, so another install path also works.
+   Required system pieces on the Quest 1:
+   - `/usr/local/lib/libquest1_v4l2.so` (Quest 1 V4L2 shim)
+   - `/opt/hybris/lib/libbionictls.so`
+   - `/opt/steamvr/steamxr_linuxarm64.json`
+   - `/usr/local/lib/libVkLayer_quest1_steamvr_compat.so`
+   - `/usr/lib/quest1` setup from Quest1-SteamOS
+2. Install `client.json` to `/home/steamos/.config/wivrn/client.json`.
+3. Add `bin/wivrn` to Steam as a non-Steam game, or start it from the Steam
+   library entry that already exists.
+4. Start the WiVRn server on the PC, then start the client.
+
+The launcher exports:
+
+- `WIVRN_CONTROLLER_PROFILE=oculus-touch-v2` for the Quest 1 Touch model and
+  offsets;
+- `WIVRN_AUTOCONNECT=1`;
+- `XR_RUNTIME_JSON=/opt/steamvr/steamxr_linuxarm64.json` and the Quest 1
+  SteamVR compat Vulkan layer when `vrserver` runs;
+- the position-flag fix library `lib/libwivrn_posfix.so`;
+- the V4L2 shim `libquest1_v4l2.so`.
+
+## What was verified
+
+On the Quest 1, a standalone FFmpeg test decoded `/tmp/q1-test-va.h264`
+(576x640 full-range BT.709 VAAPI H.264) with software `h264` and hardware
+`h264_v4l2m2m`, using the same swscale settings as the client:
+
+- `sws_setColorspaceDetails` returned 0 (`cs=1` BT.709, `range=2` full range);
+- both decoders gave the same RGB0 FNV hash `aafa1ccab4bfd86e` and mean RGB
+  `122.2, 130.4, 124.9`;
+- hardware decode returned the first frame after 2 packets, software after 1;
+- the hardware path only works with `libquest1_v4l2.so` preloaded.
+
+The new client binary was cross-compiled and installed:
+sha256 `6fa902c8c50870c08fbdf259a04722c72e9dd3db0e1720941caacc42b6f12454`.
+
+Not verified live by the author: headset visuals, real latency in games, and
+The Lab hand orientation after the blacklist fix. Please report results on the
+fork page.
+
+## Known limits
+
+- The client binary is built for this Quest 1 SteamOS image (aarch64, FFmpeg
+  8.0 / `libavcodec.so.62`, `libswscale.so.9`). It statically links libstdc++
+  and libgcc. Other images need a rebuild.
+- Hand tracking is off on this setup. SteamVR's controller skeleton is not real
+  hand tracking and gives backwards hands.
+- The V4L2 hardware decoder uses one frame of delay from FFmpeg.
+- Wi-Fi still limits quality. If 25 Mbit/s is unstable, lower `bitrate_bps` or
+  move closer to the router. If the link is clean, raise `bitrate_bps`.
+- xrizer v0.6 has known unmerged fixes for games that use controller poses
+  other than raw (`/pose/tip`, `/base`, ...). The Lab on this setup uses raw
+  pose plus skeleton.
+
+## Build and rollback
+
+See [`BUILD-NOTES.md`](BUILD-NOTES.md). Rollback copies are kept next to the
+binary on the headset (`wivrn.bin.bak-sw-20261224`, `wivrn` launcher backups).
+
+## Credits
+
+Base fork: [mcnealmatt85-boop/WiVRn](https://github.com/mcnealmatt85-boop/WiVRn).
+Quest 1 SteamOS layer, V4L2 shim and compat layer: Quest1-SteamOS.
+OpenVR runtime for Steam games: [xrizer](https://github.com/Supreeeme/xrizer).

@@ -69,6 +69,10 @@ private:
 
 	std::unique_ptr<AVCodecContext, void (*)(AVCodecContext *)> codec;
 	std::unique_ptr<SwsContext, void (*)(SwsContext *)> sws;
+	const wivrn::video_codec stream_codec;
+	bool hardware_decoder = false;
+	void open_decoder(bool hardware);
+	void fallback_to_software();
 	std::vector<uint8_t> packet;
 	uint64_t frame_index;
 	std::weak_ptr<scenes::stream> weak_scene;

@@ -1,0 +1,48 @@
+#!/bin/sh
+# Determine the install directory from this script: <dir>/bin/wivrn -> <dir>.
+DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/1000}"
+export DISPLAY="${DISPLAY:-:1}"
+export LD_LIBRARY_PATH="$DIR/vklib:/opt/hybris/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export LD_PRELOAD="/opt/hybris/lib/libbionictls.so${LD_PRELOAD:+:$LD_PRELOAD}"
+if /usr/bin/pgrep -x vrserver >/dev/null 2>&1; then
+	# SteamVR is running: use the SteamVR OpenXR runtime so its compositor shows WiVRn
+	# in the headset. The xrCreateVulkanDeviceKHR call in vrclient needs timeline semaphores,
+	# which the Adreno 540 driver lacks; the Quest 1 compat layer emulates them.
+	export XR_RUNTIME_JSON=/opt/steamvr/steamxr_linuxarm64.json
+	export QUEST1_STEAMVR_COMPAT=1
+	export QUEST1_VKSHIM_LAYER=/usr/local/lib/libVkLayer_quest1_steamvr_compat.so
+	# SteamVR reports the Touch controller skeleton as active OpenXR hand joints even when
+	# hand tracking is off. WiVRn then draws hand models (backwards, from the controller
+	# skeleton) and uses index-tip/palm pointers, so the trigger moves the dot instead of
+	# clicking. Do not request hand tracking from this runtime, and draw the Quest 1 Touch
+	# controllers with their matching aim and grip offsets.
+	# WiVRn reads this variable as a comma-separated list.
+	export WIVRN_BLACKLISTED_EXTENSIONS="XR_EXT_hand_tracking,XR_EXT_hand_tracking_data_source"
+	export WIVRN_CONTROLLER_PROFILE=oculus-touch-v2
+	# Connect to the PC server without clicking a server in the lobby.
+	export WIVRN_AUTOCONNECT=1
+	# SteamVR gives controller poses with orientation valid but position invalid, although
+	# it fills the position. WiVRn drops such poses, so add the position flags.
+	export LD_PRELOAD="$DIR/lib/libwivrn_posfix.so${LD_PRELOAD:+:$LD_PRELOAD}"
+else
+	# No SteamVR: render through Monado. The SteamVR compat layer queues vkQueueSubmit
+	# on a worker thread. Monado exports the frame fence with vkGetFenceFdKHR right
+	# after the submit, and the Adreno driver fails that call (VK_ERROR_OUT_OF_HOST_MEMORY)
+	# until its queue has taken the fence. WiVRn works on Monado without the layer.
+	export QUEST1_VKSHIM_LAYER="${QUEST1_VKSHIM_LAYER:-none}"
+fi
+# Frame client from mcnealmatt85-boop/WiVRn tag v26.11-frame1 (46ff4a5),
+# built with the FFmpeg decoder (WIVRN_USE_V4L2=OFF).
+# Changes in this build:
+#  - FFmpeg decode to UNORM RGB with BT.709 full-range conversion (fixes dark colours).
+#  - Hardware H.264/H.265 decode with h264_v4l2m2m/hevc_v4l2m2m, software fallback.
+#  - One string patched: /sys/class/drm -> /tmp/wivrn-drm (Quest 1 has no drm directory).
+# Installed sha256 6fa902c8c50870c08fbdf259a04722c72e9dd3db0e1720941caacc42b6f12454.
+# Rollback software client: cp -a "$DIR/bin/wivrn.bin.bak-sw-20261224" "$DIR/bin/wivrn.bin"
+# Rollback V4L2 fork: cp -a "$DIR/bin/wivrn.bin.bak-frame-v4l2-20261224" "$DIR/bin/wivrn.bin"
+# Rollback old client: cp -a "$DIR/bin/wivrn.bin.bak-20261224" "$DIR/bin/wivrn.bin"
+# Preload the Quest 1 V4L2 shim: FFmpeg uses it for hardware H.264/H.265 decode.
+export LD_PRELOAD="/usr/local/lib/libquest1_v4l2.so${LD_PRELOAD:+:$LD_PRELOAD}"
+mkdir -p /tmp/wivrn-drm
+exec "$DIR/bin/wivrn.bin" "$@"

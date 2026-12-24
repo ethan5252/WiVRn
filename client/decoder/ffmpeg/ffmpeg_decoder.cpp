@@ -22,12 +22,15 @@
 #include "scenes/stream.h"
 #include "spdlog/spdlog.h"
 #include <cassert>
+#include <string>
+#include <string_view>
 #include <vulkan/vulkan.hpp>
 
 extern "C"
 {
 #include <libavcodec/avcodec.h>
 #include <libavutil/buffer.h>
+#include <libavutil/error.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_vulkan.h>
 #include <libswscale/swscale.h>
@@ -61,6 +64,27 @@ static AVCodecID codec_id(wivrn::video_codec codec)
 	}
 	assert(false);
 	__builtin_unreachable();
+}
+
+static const char * hardware_decoder_name(wivrn::video_codec codec)
+{
+	using c = wivrn::video_codec;
+	switch (codec)
+	{
+		case c::h264:
+			return "h264_v4l2m2m";
+		case c::h265:
+			return "hevc_v4l2m2m";
+		default:
+			return nullptr;
+	}
+}
+
+static std::string av_error_string(int err)
+{
+	char buf[AV_ERROR_MAX_STRING_SIZE];
+	av_strerror(err, buf, sizeof(buf));
+	return buf;
 }
 
 struct decoder::ffmpeg_blit_handle : public wivrn::decoder::blit_handle
@@ -106,10 +130,11 @@ decoder::decoder(
         uint8_t stream_index,
         std::weak_ptr<scenes::stream> scene,
         shard_accumulator * accumulator) :
-        device(device),
-        codec(nullptr, free_codec_context),
-        sws(nullptr, sws_freeContext),
-        weak_scene(scene),
+		device(device),
+		codec(nullptr, free_codec_context),
+		sws(nullptr, sws_freeContext),
+		stream_codec(description.codec[stream_index]),
+		weak_scene(scene),
         accumulator(accumulator),
         extent{
                 .width = description.width,
@@ -124,7 +149,10 @@ decoder::decoder(
 
 		vk::ImageCreateInfo image_info{
 		        .imageType = vk::ImageType::e2D,
-		        .format = vk::Format::eA8B8G8R8SrgbPack32,
+		        // Raw sRGB-encoded values. The stream shader applies the sRGB transfer
+		        // function once (needs_srgb_conversion); an sRGB image format would
+		        // linearize the samples a second time and make the image dark.
+		        .format = vk::Format::eA8B8G8R8UnormPack32,
 		        .extent = {
 		                .width = extent.width,
 		                .height = extent.height,
@@ -168,17 +196,21 @@ decoder::decoder(
 		decoded_images[i].current_layout = vk::ImageLayout::eUndefined;
 	}
 
-	auto avcodec = avcodec_find_decoder(codec_id(description.codec[stream_index]));
-	if (avcodec == nullptr)
+	// Prefer the V4L2 memory-to-memory hardware decoder (Quest 1 video decoder).
+	// If it is unavailable or fails later, the software decoder is used.
+	if (hardware_decoder_name(stream_codec) != nullptr)
 	{
-		throw std::runtime_error{"avcodec_find_decoder failed"};
+		try
+		{
+			open_decoder(true);
+		}
+		catch (const std::exception & e)
+		{
+			spdlog::warn("Hardware decoder unavailable: {}", e.what());
+		}
 	}
-
-	codec.reset(avcodec_alloc_context3(avcodec));
-
-	int ret = avcodec_open2(codec.get(), avcodec, nullptr);
-	if (ret < 0)
-		throw std::runtime_error{"avcodec_open2 failed"};
+	if (!codec)
+		open_decoder(false);
 
 	rgb_sampler = vk::raii::Sampler(
 	        device,
@@ -192,6 +224,43 @@ decoder::decoder(
 	                .addressModeW = vk::SamplerAddressMode::eClampToEdge,
 	                .unnormalizedCoordinates = false,
 	        });
+}
+
+void decoder::open_decoder(bool hardware)
+{
+	const char * hw_name = hardware ? hardware_decoder_name(stream_codec) : nullptr;
+	const AVCodec * avcodec = nullptr;
+	if (hw_name != nullptr)
+		avcodec = avcodec_find_decoder_by_name(hw_name);
+	if (avcodec == nullptr)
+		avcodec = avcodec_find_decoder(codec_id(stream_codec));
+	if (avcodec == nullptr)
+		throw std::runtime_error{"avcodec_find_decoder failed"};
+
+	auto new_codec = std::unique_ptr<AVCodecContext, void (*)(AVCodecContext *)>(avcodec_alloc_context3(avcodec), free_codec_context);
+	if (!new_codec)
+		throw std::runtime_error{"avcodec_alloc_context3 failed"};
+
+	if (!hardware)
+		new_codec->thread_count = 0;
+
+	int ret = avcodec_open2(new_codec.get(), avcodec, nullptr);
+	if (ret < 0)
+		throw std::runtime_error{std::string("avcodec_open2 failed for ") + avcodec_get_name(avcodec->id) + ": " + av_error_string(ret)};
+
+	const bool using_hardware = hardware && hw_name != nullptr && std::string_view(avcodec->name) == hw_name;
+	codec = std::move(new_codec);
+	hardware_decoder = using_hardware;
+	sws.reset();
+	spdlog::info("FFmpeg decoder: {} ({})", avcodec->name, using_hardware ? "hardware" : "software");
+}
+
+void decoder::fallback_to_software()
+{
+	if (!hardware_decoder)
+		return;
+	spdlog::warn("Hardware decoder failed, falling back to software decoder");
+	open_decoder(false);
 }
 
 void decoder::push_data(std::span<std::span<const uint8_t>> data, uint64_t frame_index, bool partial)
@@ -213,31 +282,68 @@ void decoder::frame_completed(const wivrn::from_headset::feedback & feedback, co
 	packet.size = this->packet.size();
 	packet.pos = -1;
 
-	int res = AVERROR(EAGAIN);
-	while (res == AVERROR(EAGAIN))
+	std::unique_ptr<AVFrame, void (*)(AVFrame *)> frame(av_frame_alloc(), free_frame);
+	if (!frame)
+		throw std::runtime_error{"av_frame_alloc failed"};
+
+	int res = 0;
+	for (int attempt = 0; attempt < 2; attempt++)
 	{
 		res = avcodec_send_packet(codec.get(), &packet);
 		if (res == AVERROR(EAGAIN))
 		{
-			spdlog::warn("EAGAIN in avcodec_send_packet");
-			frame_completed(feedback, view_info);
+			// The decoder still holds a frame; drain it, then retry this packet.
+			res = avcodec_receive_frame(codec.get(), frame.get());
+			av_frame_unref(frame.get());
+			if (res == 0)
+				res = avcodec_send_packet(codec.get(), &packet);
+			else if (res == AVERROR(EAGAIN))
+				res = avcodec_send_packet(codec.get(), &packet);
 		}
-	}
-	if (res < 0)
-		throw std::runtime_error{"avcodec_send_packet failed"};
+		if (res < 0)
+		{
+			if (hardware_decoder && attempt == 0)
+			{
+				spdlog::warn("Hardware decoder send failed ({}), retrying with software", av_error_string(res));
+				fallback_to_software();
+				continue;
+			}
+			throw std::runtime_error{"avcodec_send_packet failed: " + av_error_string(res)};
+		}
 
-	std::unique_ptr<AVFrame, void (*)(AVFrame *)> frame(av_frame_alloc(), free_frame);
-	res = avcodec_receive_frame(codec.get(), frame.get());
-	if (res == AVERROR(EAGAIN))
-		return;
-	if (res != 0)
-		throw std::runtime_error{"avcodec_receive_frame failed"};
+		res = avcodec_receive_frame(codec.get(), frame.get());
+		if (res == AVERROR(EAGAIN))
+		{
+			this->packet.clear();
+			return;
+		}
+		if (res < 0)
+		{
+			av_frame_unref(frame.get());
+			if (hardware_decoder && attempt == 0)
+			{
+				spdlog::warn("Hardware decoder receive failed ({}), retrying with software", av_error_string(res));
+				fallback_to_software();
+				continue;
+			}
+			throw std::runtime_error{"avcodec_receive_frame failed: " + av_error_string(res)};
+		}
+		break;
+	}
 
 	this->packet.clear();
 
 	if (!sws)
 	{
 		sws.reset(sws_getContext(frame->width, frame->height, (AVPixelFormat)frame->format, extent.width, extent.height, AV_PIX_FMT_RGB0, SWS_BILINEAR, nullptr, nullptr, nullptr));
+		if (!sws)
+			throw std::runtime_error{"sws_getContext failed"};
+
+		const int * coefficients = sws_getCoefficients(
+		        frame->colorspace == AVCOL_SPC_BT470BG or frame->colorspace == AVCOL_SPC_SMPTE170M ? SWS_CS_ITU601 : SWS_CS_ITU709);
+		const int source_range = frame->color_range == AVCOL_RANGE_JPEG ? 1 : 0;
+		if (sws_setColorspaceDetails(sws.get(), coefficients, source_range, coefficients, 1, 0, 1 << 16, 1 << 16) < 0)
+			spdlog::warn("sws_setColorspaceDetails failed");
 	}
 
 	std::unique_lock lock(mutex);
